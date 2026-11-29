@@ -1,6 +1,6 @@
 use crate::particle::DebrisKind;
 use rand::Rng;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const COLUMN_WIDTH: f32 = 4.0;
 
@@ -13,6 +13,9 @@ pub struct SnowShelf {
     pub base_y: f32,
     pub heights: Vec<f32>,
     pub max_height: f32,
+    pub has_snow: bool,
+    pub settled: bool,
+    pub version: u64,
 }
 
 impl SnowShelf {
@@ -26,7 +29,16 @@ impl SnowShelf {
             base_y,
             heights: vec![0.0; num_cols],
             max_height,
+            has_snow: false,
+            settled: true,
+            version: 1,
         }
+    }
+
+    pub fn mark_modified(&mut self) {
+        self.has_snow = self.heights.iter().any(|&h| h >= 0.45);
+        self.settled = false;
+        self.version = self.version.wrapping_add(1);
     }
 
     pub fn resize_and_shift(&mut self, new_x1: f32, new_x2: f32, new_base_y: f32) {
@@ -49,6 +61,7 @@ impl SnowShelf {
                 }
             }
             self.heights = new_heights;
+            self.mark_modified();
         }
     }
 
@@ -67,7 +80,7 @@ impl SnowShelf {
         // Generous catch zone: catches flakes hitting or passing through the surface
         if py >= surface_y - 3.0 && py <= surface_y + catch_depth {
             let added = amount.min(self.max_height - self.heights[col_idx]);
-            if added > 0.0 {
+            if added > 0.005 {
                 self.heights[col_idx] = (self.heights[col_idx] + added * 0.50).min(self.max_height);
 
                 if col_idx > 0 {
@@ -78,6 +91,11 @@ impl SnowShelf {
                     self.heights[col_idx + 1] =
                         (self.heights[col_idx + 1] + added * 0.25).min(self.max_height);
                 }
+                if self.heights[col_idx] >= 0.45 {
+                    self.has_snow = true;
+                }
+                self.settled = false;
+                self.version = self.version.wrapping_add(1);
             }
             return true;
         }
@@ -86,47 +104,62 @@ impl SnowShelf {
     }
 
     pub fn diffuse_and_settle(&mut self) {
-        if self.heights.len() < 3 {
+        if !self.has_snow || self.settled || self.heights.len() < 3 {
             return;
         }
 
         // Natural angle of repose (~30-35 deg): allows rich fluffy snow mounds to form
         let max_slope = 2.4;
         let len = self.heights.len();
+        let mut changed = false;
 
         for i in 1..len - 1 {
             let diff_left = self.heights[i] - self.heights[i - 1];
             if diff_left > max_slope {
                 let transfer = (diff_left - max_slope) * 0.15;
-                self.heights[i] -= transfer;
-                self.heights[i - 1] += transfer;
+                if transfer > 0.002 {
+                    self.heights[i] -= transfer;
+                    self.heights[i - 1] += transfer;
+                    changed = true;
+                }
             }
 
             let diff_right = self.heights[i] - self.heights[i + 1];
             if diff_right > max_slope {
                 let transfer = (diff_right - max_slope) * 0.15;
-                self.heights[i] -= transfer;
-                self.heights[i + 1] += transfer;
+                if transfer > 0.002 {
+                    self.heights[i] -= transfer;
+                    self.heights[i + 1] += transfer;
+                    changed = true;
+                }
             }
         }
 
         let overhang_limit = 5.0;
         if self.heights[0] > overhang_limit {
             self.heights[0] -= 0.10;
+            changed = true;
         }
         if let Some(last) = self.heights.last_mut() {
             if *last > overhang_limit {
                 *last -= 0.10;
+                changed = true;
             }
         }
 
         // Smoothly taper down snow at the outer edges so it conforms to the window corner
         let n = self.heights.len();
         if n >= 4 {
-            if self.heights[0] > 1.2 { self.heights[0] = 1.2; }
-            if self.heights[1] > 3.5 { self.heights[1] = 3.5; }
-            if self.heights[n - 1] > 1.2 { self.heights[n - 1] = 1.2; }
-            if self.heights[n - 2] > 3.5 { self.heights[n - 2] = 3.5; }
+            if self.heights[0] > 1.2 { self.heights[0] = 1.2; changed = true; }
+            if self.heights[1] > 3.5 { self.heights[1] = 3.5; changed = true; }
+            if self.heights[n - 1] > 1.2 { self.heights[n - 1] = 1.2; changed = true; }
+            if self.heights[n - 2] > 3.5 { self.heights[n - 2] = 3.5; changed = true; }
+        }
+
+        if changed {
+            self.version = self.version.wrapping_add(1);
+        } else {
+            self.settled = true;
         }
     }
 
@@ -145,6 +178,7 @@ impl SnowShelf {
 
         // Process snow along the window in physical clusters of 2..4 columns (8-16 px wide)
         let mut col = 0;
+        let mut modified = false;
         while col < num_cols {
             let chunk_cols = rng.gen_range(2..=4).min(num_cols - col);
             let mut total_h = 0.0f32;
@@ -173,6 +207,7 @@ impl SnowShelf {
                 };
 
                 let shed_h = avg_h * shed_ratio;
+                modified = true;
 
                 // Update remaining height on the shelf
                 for i in col..(col + chunk_cols) {
@@ -260,9 +295,14 @@ impl SnowShelf {
                 for i in col..(col + chunk_cols) {
                     self.heights[i] = 0.0;
                 }
+                modified = true;
             }
 
             col += chunk_cols;
+        }
+
+        if modified {
+            self.mark_modified();
         }
     }
 }
@@ -271,22 +311,36 @@ pub struct AccumulationSystem {
     pub shelves: HashMap<isize, SnowShelf>,
     max_height: f32,
     accumulation_rate: f32,
+    active_ids_buf: HashSet<isize>,
+    min_y: f32,
+    max_y: f32,
 }
 
 impl AccumulationSystem {
     pub fn new(_screen_w: f32, _screen_h: f32, max_height: f32, accumulation_rate: f32) -> Self {
         Self {
-            shelves: HashMap::new(),
+            shelves: HashMap::with_capacity(16),
             max_height,
             accumulation_rate,
+            active_ids_buf: HashSet::with_capacity(16),
+            min_y: f32::MAX,
+            max_y: f32::MIN,
         }
     }
 
     pub fn set_params(&mut self, max_height: f32, rate: f32) {
         self.max_height = max_height;
         self.accumulation_rate = rate;
+        let mut min_base = f32::MAX;
+        let mut max_base = f32::MIN;
         for shelf in self.shelves.values_mut() {
             shelf.max_height = max_height;
+            if shelf.base_y < min_base { min_base = shelf.base_y; }
+            if shelf.base_y > max_base { max_base = shelf.base_y; }
+        }
+        if !self.shelves.is_empty() {
+            self.min_y = min_base - max_height - 4.0;
+            self.max_y = max_base + 15.0;
         }
     }
 
@@ -294,10 +348,14 @@ impl AccumulationSystem {
         &mut self,
         visible_segments: &[(isize, f32, f32, f32)],
     ) {
-        let mut active_ids = std::collections::HashSet::new();
+        self.active_ids_buf.clear();
+        let mut min_base = f32::MAX;
+        let mut max_base = f32::MIN;
 
         for &(hwnd, x1, x2, y) in visible_segments {
-            active_ids.insert(hwnd);
+            self.active_ids_buf.insert(hwnd);
+            if y < min_base { min_base = y; }
+            if y > max_base { max_base = y; }
             if let Some(shelf) = self.shelves.get_mut(&hwnd) {
                 shelf.resize_and_shift(x1, x2, y);
             } else {
@@ -306,7 +364,14 @@ impl AccumulationSystem {
             }
         }
 
-        self.shelves.retain(|id, _| active_ids.contains(id));
+        self.shelves.retain(|id, _| self.active_ids_buf.contains(id));
+        if self.shelves.is_empty() {
+            self.min_y = f32::MAX;
+            self.max_y = f32::MIN;
+        } else {
+            self.min_y = min_base - self.max_height - 4.0;
+            self.max_y = max_base + 15.0;
+        }
     }
 
     #[allow(dead_code)]
@@ -323,7 +388,7 @@ impl AccumulationSystem {
         size: f32,
         enabled: bool,
     ) -> bool {
-        if !enabled {
+        if !enabled || self.shelves.is_empty() || py < self.min_y || py > self.max_y {
             return false;
         }
 
@@ -354,8 +419,13 @@ impl AccumulationSystem {
     #[allow(dead_code)]
     pub fn clear_all(&mut self) {
         for shelf in self.shelves.values_mut() {
-            for h in shelf.heights.iter_mut() {
-                *h = 0.0;
+            if shelf.has_snow {
+                for h in shelf.heights.iter_mut() {
+                    *h = 0.0;
+                }
+                shelf.has_snow = false;
+                shelf.settled = true;
+                shelf.version = shelf.version.wrapping_add(1);
             }
         }
     }
@@ -374,6 +444,9 @@ impl AccumulationSystem {
         let mut spawned = 0usize;
 
         for shelf in self.shelves.values_mut() {
+            if !shelf.has_snow {
+                continue;
+            }
             if cx < shelf.x1 - brush_radius || cx > shelf.x2 + brush_radius {
                 continue;
             }
@@ -386,6 +459,7 @@ impl AccumulationSystem {
                 .min(shelf.heights.len() as isize - 1)
                 .max(0) as usize;
 
+            let mut modified = false;
             for i in start_col..=end_col {
                 let h = shelf.heights[i];
                 if h >= 1.2 && cy >= shelf.base_y - h - 10.0 {
@@ -396,6 +470,7 @@ impl AccumulationSystem {
                         let removed = (h * 0.28 * falloff).min(h - 0.4);
                         if removed > 0.2 {
                             shelf.heights[i] -= removed;
+                            modified = true;
                             if spawned < max_spawn && rng.gen_bool(0.45) {
                                 let kind = if removed > 2.5 {
                                     DebrisKind::MediumPellet
@@ -419,6 +494,9 @@ impl AccumulationSystem {
                     }
                 }
             }
+            if modified {
+                shelf.mark_modified();
+            }
         }
     }
 
@@ -433,6 +511,9 @@ impl AccumulationSystem {
         let mut rng = rand::thread_rng();
         let mut spawned = 0usize;
         for shelf in self.shelves.values_mut() {
+            if !shelf.has_snow {
+                continue;
+            }
             if spawned >= 2 || shelf.heights.len() < 4 {
                 break;
             }
@@ -440,6 +521,7 @@ impl AccumulationSystem {
             let h = shelf.heights[idx];
             if h >= 9.0 && rng.gen_bool(0.25) {
                 shelf.heights[idx] = (h - 0.35).max(0.0);
+                shelf.mark_modified();
                 let px = shelf.x1 + idx as f32 * COLUMN_WIDTH;
                 let py = shelf.base_y - h;
                 debris_out.push((

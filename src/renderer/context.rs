@@ -25,6 +25,7 @@ pub struct RenderContext {
     pub d2d_factory: ID2D1Factory1,
     pub d2d_device: ID2D1Device,
     pub d2d_dc: ID2D1DeviceContext,
+    pub d2d_dc3: Option<ID2D1DeviceContext3>,
     pub target_bitmap: ID2D1Bitmap1,
 }
 
@@ -98,6 +99,7 @@ impl RenderContext {
             )?;
             let d2d_device = d2d_factory.CreateDevice(&dxgi_device)?;
             let d2d_dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let d2d_dc3: Option<ID2D1DeviceContext3> = d2d_dc.cast().ok();
 
             let surface: IDXGISurface = swap_chain.GetBuffer(0)?;
             let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
@@ -129,6 +131,7 @@ impl RenderContext {
                 d2d_factory,
                 d2d_device,
                 d2d_dc,
+                d2d_dc3,
                 target_bitmap,
             })
         }

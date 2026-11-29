@@ -1,12 +1,113 @@
-use crate::accumulation::{AccumulationSystem, COLUMN_WIDTH};
+use crate::accumulation::{AccumulationSystem, SnowShelf, COLUMN_WIDTH};
 use crate::particle::{DebrisKind, DebrisParticle, FlakeType, ParticleSystem};
 use crate::renderer::context::RenderContext;
 use crate::renderer::resources::RenderResources;
 use crate::tractor::TractorSystem;
-use windows::core::Result;
+use std::collections::HashMap;
+use std::time::Instant;
+use windows::core::{Interface, Result};
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows_numerics::{Matrix3x2, Vector2};
+
+struct CachedMound {
+    fill: ID2D1PathGeometry1,
+    crust: Option<ID2D1PathGeometry1>,
+    puffs: Vec<(f32, f32, f32)>,
+}
+
+struct CachedShelfGeo {
+    version: u64,
+    last_rebuild: Instant,
+    mounds: Vec<CachedMound>,
+}
+
+pub struct ShelfGeometryCache {
+    factory_ptr: usize,
+    entries: HashMap<isize, CachedShelfGeo>,
+}
+
+impl ShelfGeometryCache {
+    pub fn new() -> Self {
+        Self {
+            factory_ptr: 0,
+            entries: HashMap::with_capacity(16),
+        }
+    }
+}
+
+pub struct SpriteBatchCache {
+    dc3_ptr: usize,
+    batch: Option<ID2D1SpriteBatch>,
+    dest_rects: Vec<D2D_RECT_F>,
+    src_rects: Vec<D2D_RECT_U>,
+    colors: Vec<D2D1_COLOR_F>,
+    transforms: Vec<Matrix3x2>,
+}
+
+impl SpriteBatchCache {
+    pub fn new() -> Self {
+        Self {
+            dc3_ptr: 0,
+            batch: None,
+            dest_rects: Vec::with_capacity(1600),
+            src_rects: Vec::with_capacity(1600),
+            colors: Vec::with_capacity(1600),
+            transforms: Vec::with_capacity(1600),
+        }
+    }
+
+    #[inline]
+    fn clear_buffers(&mut self) {
+        self.dest_rects.clear();
+        self.src_rects.clear();
+        self.colors.clear();
+        self.transforms.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, rx: f32, ry: f32, half: f32, src: D2D_RECT_U, opacity: f32, rot: f32) {
+        self.dest_rects.push(D2D_RECT_F {
+            left: -half,
+            top: -half,
+            right: half,
+            bottom: half,
+        });
+        self.src_rects.push(src);
+        self.colors.push(D2D1_COLOR_F {
+            r: opacity,
+            g: opacity,
+            b: opacity,
+            a: opacity,
+        });
+        let mat = if rot != 0.0 {
+            let (s, c) = rot.sin_cos();
+            Matrix3x2 {
+                M11: c,
+                M12: s,
+                M21: -s,
+                M22: c,
+                M31: rx,
+                M32: ry,
+            }
+        } else {
+            Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: rx,
+                M32: ry,
+            }
+        };
+        self.transforms.push(mat);
+    }
+}
+
+const SRC_SMALL_SOFT: D2D_RECT_U = D2D_RECT_U { left: 1, top: 1, right: 63, bottom: 63 };
+const SRC_MEDIUM_CRYSTAL: D2D_RECT_U = D2D_RECT_U { left: 65, top: 1, right: 127, bottom: 63 };
+const SRC_LARGE_FLUFF: D2D_RECT_U = D2D_RECT_U { left: 129, top: 1, right: 191, bottom: 63 };
+const SRC_GLITTER: D2D_RECT_U = D2D_RECT_U { left: 193, top: 1, right: 255, bottom: 63 };
 
 pub struct DrawEngine;
 
@@ -17,20 +118,26 @@ impl DrawEngine {
         particles: &ParticleSystem,
         accumulation: &AccumulationSystem,
         tractor: &TractorSystem,
+        shelf_cache: &mut ShelfGeometryCache,
+        sprite_cache: &mut SpriteBatchCache,
         accumulation_opacity: f32,
         occluders: Option<&[(f32, f32, f32, f32)]>,
         virtual_x: f32,
         virtual_y: f32,
+        screen_w: f32,
+        screen_h: f32,
     ) -> Result<()> {
         let dc = &ctx.d2d_dc;
         let factory = &ctx.d2d_factory;
 
-        // 1. Draw Accumulated Snow Mounds on application windows
+        // 1. Draw Accumulated Snow Mounds on application windows (using cached local-space PathGeometry1)
         Self::draw_shelf_mounds(
             dc,
             factory,
             resources,
             accumulation,
+            shelf_cache,
+            tractor.active,
             accumulation_opacity,
             virtual_x,
             virtual_y,
@@ -39,12 +146,147 @@ impl DrawEngine {
         // 2. Draw Snowplow Tractor clearing snow along window ledges
         Self::draw_tractor(dc, factory, resources, tractor, accumulation_opacity, virtual_x, virtual_y)?;
 
-        // 3. Draw Dislodged Falling Debris (avalanche chunks, pellets, powder mist)
-        Self::draw_debris(dc, resources, &particles.debris, virtual_x, virtual_y)?;
+        // 3. Draw all Shelf Puffs, Debris & Falling Snowflakes in ONE single GPU SpriteBatch call
+        if let Some(dc3) = &ctx.d2d_dc3 {
+            Self::draw_all_sprites_batched(
+                dc3,
+                resources,
+                particles,
+                accumulation,
+                shelf_cache,
+                sprite_cache,
+                accumulation_opacity,
+                occluders,
+                virtual_x,
+                virtual_y,
+                screen_w,
+                screen_h,
+            )?;
+        } else {
+            Self::draw_debris(dc, resources, &particles.debris, virtual_x, virtual_y, screen_w, screen_h)?;
+            Self::draw_particles(dc, resources, particles, occluders, virtual_x, virtual_y, screen_w, screen_h)?;
+        }
 
-        // 4. Draw Falling Ambient Snowflakes (optionally occluded by open application windows)
-        Self::draw_particles(dc, resources, particles, occluders, virtual_x, virtual_y)?;
+        Ok(())
+    }
 
+    fn draw_all_sprites_batched(
+        dc3: &ID2D1DeviceContext3,
+        resources: &RenderResources,
+        particles: &ParticleSystem,
+        accumulation: &AccumulationSystem,
+        shelf_cache: &ShelfGeometryCache,
+        cache: &mut SpriteBatchCache,
+        accumulation_opacity: f32,
+        occluders: Option<&[(f32, f32, f32, f32)]>,
+        virt_x: f32,
+        virt_y: f32,
+        screen_w: f32,
+        screen_h: f32,
+    ) -> Result<()> {
+        unsafe {
+            let dc3_raw = dc3.as_raw() as usize;
+            if cache.dc3_ptr != dc3_raw || cache.batch.is_none() {
+                cache.batch = Some(dc3.CreateSpriteBatch()?);
+                cache.dc3_ptr = dc3_raw;
+            }
+
+            cache.clear_buffers();
+
+            // Shelf powder puffs on crests
+            let puff_op = 0.45 * accumulation_opacity.clamp(0.15, 1.0);
+            for shelf in accumulation.shelves.values() {
+                if !shelf.has_snow {
+                    continue;
+                }
+                if let Some(entry) = shelf_cache.entries.get(&shelf.id) {
+                    let tx = shelf.x1 - virt_x;
+                    let ty = shelf.base_y - virt_y;
+                    for mound in &entry.mounds {
+                        for &(px, py, puff_size) in &mound.puffs {
+                            cache.push(tx + px, ty + py, puff_size, SRC_SMALL_SOFT, puff_op, 0.0);
+                        }
+                    }
+                }
+            }
+
+            // Debris sprites
+            for d in &particles.debris {
+                if !d.active {
+                    continue;
+                }
+                let rx = d.x - virt_x;
+                let ry = d.y - virt_y;
+                if rx < -40.0 || rx > screen_w + 40.0 || ry < -40.0 || ry > screen_h + 40.0 {
+                    continue;
+                }
+                let (src, rot) = match d.kind {
+                    DebrisKind::Chunk => (SRC_LARGE_FLUFF, d.rotation),
+                    DebrisKind::MediumPellet => (SRC_MEDIUM_CRYSTAL, d.rotation),
+                    DebrisKind::PowderDust => (SRC_SMALL_SOFT, 0.0),
+                };
+                cache.push(rx, ry, d.size, src, d.opacity, rot);
+            }
+
+            // Ambient snowflakes
+            for p in &particles.particles {
+                if !p.active {
+                    continue;
+                }
+                let rx = p.x - virt_x;
+                let ry = p.y - virt_y;
+                if rx < -30.0 || rx > screen_w + 30.0 || ry < -30.0 || ry > screen_h + 30.0 {
+                    continue;
+                }
+                if let Some(rects) = occluders {
+                    let mut occluded = false;
+                    for &(x1, x2, y1, y2) in rects {
+                        if p.x >= x1 && p.x <= x2 && p.y >= y1 && p.y <= y2 {
+                            occluded = true;
+                            break;
+                        }
+                    }
+                    if occluded {
+                        continue;
+                    }
+                }
+                let (src, rot) = match p.flake_type {
+                    FlakeType::SmallSoft => (SRC_SMALL_SOFT, 0.0),
+                    FlakeType::MediumCrystal => (SRC_MEDIUM_CRYSTAL, p.rotation),
+                    FlakeType::LargeFluff => (SRC_LARGE_FLUFF, p.rotation),
+                    FlakeType::Glitter => (SRC_GLITTER, p.rotation),
+                };
+                cache.push(rx, ry, p.size, src, p.opacity, rot);
+            }
+
+            let count = cache.dest_rects.len() as u32;
+            if count > 0 {
+                if let Some(batch) = &cache.batch {
+                    batch.Clear();
+                    batch.AddSprites(
+                        count,
+                        cache.dest_rects.as_ptr(),
+                        Some(cache.src_rects.as_ptr()),
+                        Some(cache.colors.as_ptr()),
+                        Some(cache.transforms.as_ptr()),
+                        std::mem::size_of::<D2D_RECT_F>() as u32,
+                        std::mem::size_of::<D2D_RECT_U>() as u32,
+                        std::mem::size_of::<D2D1_COLOR_F>() as u32,
+                        std::mem::size_of::<Matrix3x2>() as u32,
+                    )?;
+                    dc3.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    dc3.DrawSpriteBatch(
+                        batch,
+                        0,
+                        count,
+                        &resources.sprite_atlas,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE,
+                    );
+                    dc3.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -55,12 +297,20 @@ impl DrawEngine {
         occluders: Option<&[(f32, f32, f32, f32)]>,
         virt_x: f32,
         virt_y: f32,
+        screen_w: f32,
+        screen_h: f32,
     ) -> Result<()> {
         unsafe {
             let mut transform_dirty = false;
 
             for p in &particles.particles {
                 if !p.active {
+                    continue;
+                }
+
+                let rx = p.x - virt_x;
+                let ry = p.y - virt_y;
+                if rx < -30.0 || rx > screen_w + 30.0 || ry < -30.0 || ry > screen_h + 30.0 {
                     continue;
                 }
 
@@ -78,9 +328,6 @@ impl DrawEngine {
                     }
                 }
 
-                let rx = p.x - virt_x;
-                let ry = p.y - virt_y;
-
                 let half_size = p.size;
                 let dest_rect = D2D_RECT_F {
                     left: rx - half_size,
@@ -96,7 +343,9 @@ impl DrawEngine {
                     FlakeType::Glitter => &resources.sprite_glitter,
                 };
 
-                if p.rotation.abs() > 0.01 {
+                // Soft circular discs are radially symmetric, so skip per-particle matrix rotation for them
+                let needs_rot = p.flake_type != FlakeType::SmallSoft && p.rotation.abs() > 0.02;
+                if needs_rot {
                     let rot_deg = p.rotation.to_degrees();
                     let rot_mat = Matrix3x2::rotation_around(rot_deg, Vector2 { X: rx, Y: ry });
                     dc.SetTransform(&rot_mat);
@@ -129,6 +378,8 @@ impl DrawEngine {
         debris: &[DebrisParticle],
         virt_x: f32,
         virt_y: f32,
+        screen_w: f32,
+        screen_h: f32,
     ) -> Result<()> {
         unsafe {
             let mut transform_dirty = false;
@@ -140,6 +391,9 @@ impl DrawEngine {
 
                 let rx = d.x - virt_x;
                 let ry = d.y - virt_y;
+                if rx < -40.0 || rx > screen_w + 40.0 || ry < -40.0 || ry > screen_h + 40.0 {
+                    continue;
+                }
 
                 let half_size = d.size;
                 let dest_rect = D2D_RECT_F {
@@ -155,7 +409,8 @@ impl DrawEngine {
                     DebrisKind::PowderDust => &resources.sprite_small_soft,
                 };
 
-                if d.rotation.abs() > 0.01 {
+                let needs_rot = d.kind != DebrisKind::PowderDust && d.rotation.abs() > 0.02;
+                if needs_rot {
                     let rot_deg = d.rotation.to_degrees();
                     let rot_mat = Matrix3x2::rotation_around(rot_deg, Vector2 { X: rx, Y: ry });
                     dc.SetTransform(&rot_mat);
@@ -187,17 +442,81 @@ impl DrawEngine {
         factory: &ID2D1Factory1,
         resources: &RenderResources,
         accumulation: &AccumulationSystem,
+        shelf_cache: &mut ShelfGeometryCache,
+        force_fast_rebuild: bool,
         accumulation_opacity: f32,
         virt_x: f32,
         virt_y: f32,
     ) -> Result<()> {
+        let factory_raw = factory.as_raw() as usize;
+        if shelf_cache.factory_ptr != factory_raw {
+            shelf_cache.entries.clear();
+            shelf_cache.factory_ptr = factory_raw;
+        }
+
+        if shelf_cache.entries.len() > accumulation.shelves.len() + 8 {
+            shelf_cache
+                .entries
+                .retain(|id, _| accumulation.shelves.contains_key(id));
+        }
+
+        let now = Instant::now();
         let op = accumulation_opacity.clamp(0.15, 1.0);
         unsafe {
             resources.mound_fill_brush.SetOpacity(op);
             resources.mound_outline_brush.SetOpacity(0.62 * op);
             resources.mound_highlight_brush.SetOpacity(0.85 * op);
+
+            let mut did_transform = false;
             for shelf in accumulation.shelves.values() {
-                Self::draw_single_shelf(dc, factory, resources, shelf, op, virt_x, virt_y)?;
+                if !shelf.has_snow || shelf.heights.len() < 2 {
+                    shelf_cache.entries.remove(&shelf.id);
+                    continue;
+                }
+
+                // Batch PathGeometry tessellation to ~10Hz during gentle snow accumulation (immediate on tractor/clear)
+                let need_rebuild = match shelf_cache.entries.get(&shelf.id) {
+                    Some(entry) => {
+                        entry.version != shelf.version
+                            && (force_fast_rebuild
+                                || now.duration_since(entry.last_rebuild).as_millis() >= 100)
+                    }
+                    None => true,
+                };
+
+                if need_rebuild {
+                    let mounds = Self::build_local_mounds(factory, shelf)?;
+                    shelf_cache.entries.insert(
+                        shelf.id,
+                        CachedShelfGeo {
+                            version: shelf.version,
+                            last_rebuild: now,
+                            mounds,
+                        },
+                    );
+                }
+
+                if let Some(entry) = shelf_cache.entries.get(&shelf.id) {
+                    if entry.mounds.is_empty() {
+                        continue;
+                    }
+                    let tx = shelf.x1 - virt_x;
+                    let ty = shelf.base_y - virt_y;
+                    dc.SetTransform(&Matrix3x2::translation(tx, ty));
+                    did_transform = true;
+
+                    for mound in &entry.mounds {
+                        dc.DrawGeometry(&mound.fill, &resources.mound_outline_brush, 1.8, None);
+                        dc.FillGeometry(&mound.fill, &resources.mound_fill_brush, None);
+                        if let Some(crust) = &mound.crust {
+                            dc.DrawGeometry(crust, &resources.mound_highlight_brush, 0.9, None);
+                        }
+                    }
+                }
+            }
+
+            if did_transform {
+                dc.SetTransform(&Matrix3x2::identity());
             }
             resources.mound_fill_brush.SetOpacity(1.0);
             resources.mound_outline_brush.SetOpacity(1.0);
@@ -206,25 +525,14 @@ impl DrawEngine {
         Ok(())
     }
 
-    unsafe fn draw_single_shelf(
-        dc: &ID2D1DeviceContext,
+    unsafe fn build_local_mounds(
         factory: &ID2D1Factory1,
-        resources: &RenderResources,
-        shelf: &crate::accumulation::SnowShelf,
-        accumulation_opacity: f32,
-        virt_x: f32,
-        virt_y: f32,
-    ) -> Result<()> {
+        shelf: &SnowShelf,
+    ) -> Result<Vec<CachedMound>> {
+        let mut mounds = Vec::new();
         let num_cols = shelf.heights.len();
-        if num_cols < 2 {
-            return Ok(());
-        }
+        let max_local_x = (shelf.x2 - shelf.x1).max(COLUMN_WIDTH);
 
-        let sx1 = shelf.x1 - virt_x;
-        let sx2 = shelf.x2 - virt_x;
-        let base_y = shelf.base_y - virt_y;
-
-        // Group into contiguous snow mounds with height >= 0.45 px
         let min_threshold = 0.45f32;
         let mut c = 0;
         while c < num_cols {
@@ -243,7 +551,6 @@ impl DrawEngine {
             }
             let end = c - 1;
 
-            // Render when snow has formed a visible mound (>= 0.65 px)
             if peak_h < 0.65 {
                 continue;
             }
@@ -251,36 +558,33 @@ impl DrawEngine {
             let fill_geo = factory.CreatePathGeometry()?;
             let sink = fill_geo.Open()?;
 
-            // Left anchor point on the ledge
-            let left_anchor_x = (sx1 + start as f32 * COLUMN_WIDTH - 2.0).max(sx1);
-            let right_anchor_x = (sx1 + (end + 1) as f32 * COLUMN_WIDTH + 2.0).min(sx2);
+            let left_anchor_x = (start as f32 * COLUMN_WIDTH - 2.0).max(0.0);
+            let right_anchor_x = ((end + 1) as f32 * COLUMN_WIDTH + 2.0).min(max_local_x);
 
             sink.BeginFigure(
                 Vector2 {
                     X: left_anchor_x,
-                    Y: base_y,
+                    Y: 0.0,
                 },
                 D2D1_FIGURE_BEGIN_FILLED,
             );
 
-            // Left slope: smoothly transition from base_y up to start column
-            let start_pt_x = sx1 + start as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
-            let start_pt_y = base_y - shelf.heights[start];
+            let start_pt_x = start as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
+            let start_pt_y = -shelf.heights[start];
             sink.AddLine(Vector2 {
                 X: (left_anchor_x + start_pt_x) * 0.5,
-                Y: (base_y + start_pt_y) * 0.5,
+                Y: start_pt_y * 0.5,
             });
             sink.AddLine(Vector2 {
                 X: start_pt_x,
                 Y: start_pt_y,
             });
 
-            // Smooth upper contour using midpoint Quadratic Beziers
             let mut prev_x = start_pt_x;
             let mut prev_y = start_pt_y;
             for i in (start + 1)..=end {
-                let cur_x = sx1 + i as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
-                let cur_y = base_y - shelf.heights[i];
+                let cur_x = i as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
+                let cur_y = -shelf.heights[i];
                 let mid_x = (prev_x + cur_x) * 0.5;
                 let mid_y = (prev_y + cur_y) * 0.5;
                 sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
@@ -292,36 +596,27 @@ impl DrawEngine {
             }
             sink.AddLine(Vector2 { X: prev_x, Y: prev_y });
 
-            // Right slope: smoothly transition down to base_y
-            let end_pt_x = sx1 + end as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
-            let end_pt_y = base_y - shelf.heights[end];
+            let end_pt_x = end as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
+            let end_pt_y = -shelf.heights[end];
             sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
                 point1: Vector2 {
                     X: (end_pt_x + right_anchor_x) * 0.5,
-                    Y: (base_y + end_pt_y) * 0.5,
+                    Y: end_pt_y * 0.5,
                 },
                 point2: Vector2 {
                     X: right_anchor_x,
-                    Y: base_y,
+                    Y: 0.0,
                 },
             });
 
-            // Close figure along the bottom ledge
             sink.AddLine(Vector2 {
                 X: left_anchor_x,
-                Y: base_y,
+                Y: 0.0,
             });
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
 
-            // Subtle cool ice-blue contour around the mound so snow is visible on white backgrounds
-            dc.DrawGeometry(&fill_geo, &resources.mound_outline_brush, 1.8, None);
-
-            // Fill with soft snow mound brush
-            dc.FillGeometry(&fill_geo, &resources.mound_fill_brush, None);
-
-            // Soft frosty highlight on top crest ONLY if snow is thick enough (>= 1.6 px)
-            if peak_h >= 1.6 {
+            let crust = if peak_h >= 1.6 {
                 let crust_geo = factory.CreatePathGeometry()?;
                 let crust_sink = crust_geo.Open()?;
 
@@ -336,8 +631,8 @@ impl DrawEngine {
                 let mut c_prev_x = start_pt_x;
                 let mut c_prev_y = start_pt_y;
                 for i in (start + 1)..=end {
-                    let cur_x = sx1 + i as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
-                    let cur_y = base_y - shelf.heights[i];
+                    let cur_x = i as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
+                    let cur_y = -shelf.heights[i];
                     let mid_x = (c_prev_x + cur_x) * 0.5;
                     let mid_y = (c_prev_y + cur_y) * 0.5;
                     crust_sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
@@ -351,38 +646,32 @@ impl DrawEngine {
 
                 crust_sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 crust_sink.Close()?;
+                Some(crust_geo)
+            } else {
+                None
+            };
 
-                dc.DrawGeometry(&crust_geo, &resources.mound_highlight_brush, 0.9, None);
-            }
-
-            // Fluffy powder puffs on local peaks for thick snow caps (>= 3.0 px)
+            let mut puffs = Vec::new();
             if peak_h >= 3.0 {
                 for i in start..=end {
                     let h = shelf.heights[i];
                     if h >= 2.5 && (i % 2 == 0) {
-                        let px = sx1 + i as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
-                        let py = base_y - h;
+                        let px = i as f32 * COLUMN_WIDTH + COLUMN_WIDTH * 0.5;
+                        let py = -h;
                         let puff_size = (h * 0.5).clamp(3.0, 7.5);
-                        let dest_rect = D2D_RECT_F {
-                            left: px - puff_size,
-                            top: py - puff_size * 0.7,
-                            right: px + puff_size,
-                            bottom: py + puff_size * 0.7,
-                        };
-                        dc.DrawBitmap(
-                            &resources.sprite_small_soft,
-                            Some(&dest_rect),
-                            0.45 * accumulation_opacity,
-                            D2D1_INTERPOLATION_MODE_LINEAR,
-                            None,
-                            None,
-                        );
+                        puffs.push((px, py, puff_size));
                     }
                 }
             }
+
+            mounds.push(CachedMound {
+                fill: fill_geo,
+                crust,
+                puffs,
+            });
         }
 
-        Ok(())
+        Ok(mounds)
     }
 
     fn draw_tractor(

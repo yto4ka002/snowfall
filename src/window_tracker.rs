@@ -175,175 +175,303 @@ impl WindowRecord {
     }
 }
 
+fn utf16_contains_ignore_ascii_case(haystack: &[u16], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    for start in 0..=(haystack.len() - needle.len()) {
+        let mut matched = true;
+        for (i, &nb) in needle.iter().enumerate() {
+            let ch = haystack[start + i];
+            let c_lower = if ch >= b'A' as u16 && ch <= b'Z' as u16 {
+                ch + 32
+            } else {
+                ch
+            };
+            if c_lower != nb as u16 {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+struct TrackedEnumEntry {
+    hwnd: HWND,
+    raw_rect: RECT,
+    dwm_rect: RECT,
+    is_maximized: bool,
+}
+
 pub struct WindowTracker {
     pub tracked_windows: HashMap<isize, WindowRecord>,
     pub all_visible_surfaces: Vec<SurfaceSegment>,
+    pub surfaces_dirty: bool,
     our_hwnd: HWND,
+    last_full_enum: Instant,
+    ordered_windows: Vec<TrackedEnumEntry>,
+    occluders_work: Vec<RECT>,
+    segments_work: Vec<(f32, f32)>,
+    next_segs_work: Vec<(f32, f32)>,
 }
 
 impl WindowTracker {
     pub fn new(our_hwnd: HWND) -> Self {
         Self {
             tracked_windows: HashMap::new(),
-            all_visible_surfaces: Vec::new(),
+            all_visible_surfaces: Vec::with_capacity(32),
+            surfaces_dirty: true,
             our_hwnd,
+            last_full_enum: Instant::now() - std::time::Duration::from_secs(10),
+            ordered_windows: Vec::with_capacity(32),
+            occluders_work: Vec::with_capacity(32),
+            segments_work: Vec::with_capacity(8),
+            next_segs_work: Vec::with_capacity(8),
         }
     }
 
     pub fn update(&mut self, shake_sensitivity: f32) {
-        for record in self.tracked_windows.values_mut() {
-            record.updated_this_tick = false;
-            record.visible_segments.clear();
-        }
+        self.surfaces_dirty = false;
+        let now = Instant::now();
+        let do_full_enum = now.duration_since(self.last_full_enum).as_millis() >= 350;
 
-        let mut enumerated: Vec<(HWND, RECT)> = Vec::with_capacity(32);
+        if do_full_enum {
+            self.last_full_enum = now;
+            self.ordered_windows.clear();
 
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let list = &mut *(lparam.0 as *mut Vec<(HWND, RECT)>);
-
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                return TRUE;
+            struct EnumCtx {
+                our_hwnd: HWND,
+                list: *mut Vec<TrackedEnumEntry>,
             }
 
-            // Exclude cloaked windows (hidden virtual desktop / UWP background)
-            let mut cloaked = 0u32;
-            let hr = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut _ as *mut _,
-                std::mem::size_of::<u32>() as u32,
-            );
-            if hr.is_ok() && cloaked != 0 {
-                return TRUE;
-            }
+            unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let ctx = &*(lparam.0 as *const EnumCtx);
+                if hwnd == ctx.our_hwnd {
+                    return TRUE;
+                }
 
-            // Extended styles check: exclude tool windows, transparent windows, non-activatable overlays
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            if (ex_style & (WS_EX_TOOLWINDOW.0 as i32 | WS_EX_TRANSPARENT.0 as i32)) != 0 {
-                return TRUE;
-            }
+                // Fast local win32k checks FIRST (zero DWM IPC)
+                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    return TRUE;
+                }
 
-            let mut rect = RECT::default();
-            let hr_bounds = DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
-                &mut rect as *mut _ as *mut _,
-                std::mem::size_of::<RECT>() as u32,
-            );
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                if (ex_style & (WS_EX_TOOLWINDOW.0 as i32 | WS_EX_TRANSPARENT.0 as i32)) != 0 {
+                    return TRUE;
+                }
 
-            if hr_bounds.is_err() {
-                let _ = GetWindowRect(hwnd, &mut rect);
-            }
-
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-
-            // Application windows where snow accumulates must be large enough:
-            // height >= 90 rejects taskbars (40-55px) and thin toolbars completely
-            if width >= 180 && height >= 90 && rect.bottom > 0 && rect.right > 0 {
-                let class_name_buf = &mut [0u16; 64];
-                let len = GetClassNameW(hwnd, class_name_buf);
-                let class_name = String::from_utf16_lossy(&class_name_buf[..len as usize]);
-                let class_lower = class_name.to_lowercase();
-
-                // Explicitly filter out Windows Shell, Taskbars, Start Menu, System trays, overlays
-                if class_lower.contains("shell_traywnd")
-                    || class_lower.contains("shell_secondarytraywnd")
-                    || class_lower.contains("progman")
-                    || class_lower.contains("workerw")
-                    || class_lower.contains("corewindow")
-                    || class_lower.contains("xamlexplorer")
-                    || class_lower.contains("overflow")
-                    || class_lower.contains("snowfall")
-                    || class_lower.contains("taskview")
-                    || class_lower.contains("cortana")
-                    || class_lower.contains("searchhost")
+                let mut raw_rect = RECT::default();
+                if GetWindowRect(hwnd, &mut raw_rect).is_err() {
+                    return TRUE;
+                }
+                if raw_rect.right - raw_rect.left < 180
+                    || raw_rect.bottom - raw_rect.top < 90
+                    || raw_rect.bottom <= 0
+                    || raw_rect.right <= 0
                 {
                     return TRUE;
                 }
 
-                list.push((hwnd, rect));
+                let class_name_buf = &mut [0u16; 64];
+                let len = GetClassNameW(hwnd, class_name_buf) as usize;
+                let cls = &class_name_buf[..len.min(64)];
+
+                if utf16_contains_ignore_ascii_case(cls, b"shell_traywnd")
+                    || utf16_contains_ignore_ascii_case(cls, b"shell_secondarytraywnd")
+                    || utf16_contains_ignore_ascii_case(cls, b"progman")
+                    || utf16_contains_ignore_ascii_case(cls, b"workerw")
+                    || utf16_contains_ignore_ascii_case(cls, b"corewindow")
+                    || utf16_contains_ignore_ascii_case(cls, b"xamlexplorer")
+                    || utf16_contains_ignore_ascii_case(cls, b"overflow")
+                    || utf16_contains_ignore_ascii_case(cls, b"snowfall")
+                    || utf16_contains_ignore_ascii_case(cls, b"taskview")
+                    || utf16_contains_ignore_ascii_case(cls, b"cortana")
+                    || utf16_contains_ignore_ascii_case(cls, b"searchhost")
+                {
+                    return TRUE;
+                }
+
+                // Only call DWM IPC for actual qualifying visible application windows
+                let mut cloaked = 0u32;
+                let hr = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_CLOAKED,
+                    &mut cloaked as *mut _ as *mut _,
+                    std::mem::size_of::<u32>() as u32,
+                );
+                if hr.is_ok() && cloaked != 0 {
+                    return TRUE;
+                }
+
+                let mut dwm_rect = raw_rect;
+                let _ = DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    &mut dwm_rect as *mut _ as *mut _,
+                    std::mem::size_of::<RECT>() as u32,
+                );
+
+                let width = dwm_rect.right - dwm_rect.left;
+                let height = dwm_rect.bottom - dwm_rect.top;
+                if width >= 180 && height >= 90 && dwm_rect.bottom > 0 && dwm_rect.right > 0 {
+                    let is_maximized = IsZoomed(hwnd).as_bool();
+                    (*ctx.list).push(TrackedEnumEntry {
+                        hwnd,
+                        raw_rect,
+                        dwm_rect,
+                        is_maximized,
+                    });
+                }
+
+                TRUE
             }
 
-            TRUE
+            unsafe {
+                let ctx = EnumCtx {
+                    our_hwnd: self.our_hwnd,
+                    list: &mut self.ordered_windows as *mut Vec<TrackedEnumEntry>,
+                };
+                let _ = EnumWindows(Some(enum_proc), LPARAM(&ctx as *const EnumCtx as isize));
+            }
+            self.surfaces_dirty = true;
+        } else {
+            // Ultra-fast 60Hz path: GetWindowRect (zero DWM IPC unless a window actually moved!)
+            for entry in self.ordered_windows.iter_mut() {
+                unsafe {
+                    if !IsWindowVisible(entry.hwnd).as_bool() || IsIconic(entry.hwnd).as_bool() {
+                        if entry.dwm_rect.right != entry.dwm_rect.left {
+                            entry.dwm_rect = RECT::default();
+                            entry.raw_rect = RECT::default();
+                            self.surfaces_dirty = true;
+                        }
+                        continue;
+                    }
+                    let mut new_raw = RECT::default();
+                    if GetWindowRect(entry.hwnd, &mut new_raw).is_ok()
+                        && (new_raw.left != entry.raw_rect.left
+                            || new_raw.top != entry.raw_rect.top
+                            || new_raw.right != entry.raw_rect.right
+                            || new_raw.bottom != entry.raw_rect.bottom)
+                    {
+                        if (new_raw.right - new_raw.left) != (entry.raw_rect.right - entry.raw_rect.left)
+                            || (new_raw.bottom - new_raw.top) != (entry.raw_rect.bottom - entry.raw_rect.top)
+                        {
+                            entry.is_maximized = IsZoomed(entry.hwnd).as_bool();
+                        }
+                        entry.raw_rect = new_raw;
+                        let mut new_dwm = new_raw;
+                        let _ = DwmGetWindowAttribute(
+                            entry.hwnd,
+                            DWMWA_EXTENDED_FRAME_BOUNDS,
+                            &mut new_dwm as *mut _ as *mut _,
+                            std::mem::size_of::<RECT>() as u32,
+                        );
+                        entry.dwm_rect = new_dwm;
+                        self.surfaces_dirty = true;
+                    }
+                }
+            }
         }
 
-        unsafe {
-            let ptr = &mut enumerated as *mut Vec<(HWND, RECT)> as isize;
-            let _ = EnumWindows(Some(enum_proc), LPARAM(ptr));
+        for record in self.tracked_windows.values_mut() {
+            record.updated_this_tick = false;
+            record.shake_triggered = false;
         }
 
-        self.all_visible_surfaces.clear();
-        let mut occluders: Vec<RECT> = Vec::with_capacity(enumerated.len());
-
-        for (hwnd, rect) in enumerated {
-            if hwnd == self.our_hwnd {
+        // Track position & shake detection at 60Hz for every tracked window
+        for entry in &self.ordered_windows {
+            let rect = entry.dwm_rect;
+            if rect.right - rect.left < 180 || rect.bottom - rect.top < 90 {
                 continue;
             }
-
-            let hwnd_key = hwnd.0 as isize;
-
+            let hwnd_key = entry.hwnd.0 as isize;
             let record = self
                 .tracked_windows
                 .entry(hwnd_key)
                 .or_insert_with(|| WindowRecord::new(hwnd_key, rect));
             record.update_position(rect, shake_sensitivity);
             record.updated_this_tick = true;
+        }
+
+        self.tracked_windows.retain(|_, record| record.updated_this_tick);
+
+        // Only recompute Z-order clipped segments when window set or coordinates actually changed
+        if !self.surfaces_dirty {
+            return;
+        }
+
+        self.all_visible_surfaces.clear();
+        self.occluders_work.clear();
+
+        for entry in &self.ordered_windows {
+            let rect = entry.dwm_rect;
+            if rect.right - rect.left < 180 || rect.bottom - rect.top < 90 {
+                continue;
+            }
+            let hwnd_key = entry.hwnd.0 as isize;
 
             let edge_y = rect.top as f32 + 1.5;
-            let mut segments = vec![(rect.left as f32, rect.right as f32)];
+            self.segments_work.clear();
+            self.segments_work.push((rect.left as f32, rect.right as f32));
 
-            for occ in &occluders {
+            for occ in &self.occluders_work {
                 if edge_y >= occ.top as f32 && edge_y <= occ.bottom as f32 {
                     let occ_x1 = occ.left as f32;
                     let occ_x2 = occ.right as f32;
 
-                    let mut next_segs = Vec::new();
-                    for (s_x1, s_x2) in segments {
+                    self.next_segs_work.clear();
+                    for &(s_x1, s_x2) in &self.segments_work {
                         if occ_x1 <= s_x1 && occ_x2 >= s_x2 {
                             continue;
                         } else if occ_x1 > s_x1 && occ_x2 < s_x2 {
-                            next_segs.push((s_x1, occ_x1));
-                            next_segs.push((occ_x2, s_x2));
+                            self.next_segs_work.push((s_x1, occ_x1));
+                            self.next_segs_work.push((occ_x2, s_x2));
                         } else if occ_x1 <= s_x1 && occ_x2 > s_x1 {
-                            next_segs.push((occ_x2, s_x2));
+                            self.next_segs_work.push((occ_x2, s_x2));
                         } else if occ_x1 < s_x2 && occ_x2 >= s_x2 {
-                            next_segs.push((s_x1, occ_x1));
+                            self.next_segs_work.push((s_x1, occ_x1));
                         } else {
-                            next_segs.push((s_x1, s_x2));
+                            self.next_segs_work.push((s_x1, s_x2));
                         }
                     }
-                    segments = next_segs;
+                    std::mem::swap(&mut self.segments_work, &mut self.next_segs_work);
                 }
             }
 
-            // In Windows 11, non-maximized windows have rounded top corners (radius ~10px).
-            // Insetting outer edges prevents snow from hanging in thin air over curved corners!
-            let is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
-            let corner_inset = if is_maximized { 0.0f32 } else { 10.0f32 };
+            let corner_inset = if entry.is_maximized { 0.0f32 } else { 10.0f32 };
 
-            for (mut x1, mut x2) in segments {
-                if (x1 - rect.left as f32).abs() < 3.0 {
-                    x1 += corner_inset;
-                }
-                if (x2 - rect.right as f32).abs() < 3.0 {
-                    x2 -= corner_inset;
-                }
-                if x2 - x1 >= 24.0 {
-                    let seg = SurfaceSegment {
-                        hwnd: hwnd_key,
-                        x1,
-                        x2,
-                        y: edge_y,
-                    };
-                    record.visible_segments.push(seg);
-                    self.all_visible_surfaces.push(seg);
+            if let Some(record) = self.tracked_windows.get_mut(&hwnd_key) {
+                record.visible_segments.clear();
+                for &(orig_x1, orig_x2) in &self.segments_work {
+                    let mut x1 = orig_x1;
+                    let mut x2 = orig_x2;
+                    if (x1 - rect.left as f32).abs() < 3.0 {
+                        x1 += corner_inset;
+                    }
+                    if (x2 - rect.right as f32).abs() < 3.0 {
+                        x2 -= corner_inset;
+                    }
+                    if x2 - x1 >= 24.0 {
+                        let seg = SurfaceSegment {
+                            hwnd: hwnd_key,
+                            x1,
+                            x2,
+                            y: edge_y,
+                        };
+                        record.visible_segments.push(seg);
+                        self.all_visible_surfaces.push(seg);
+                    }
                 }
             }
 
-            occluders.push(rect);
+            self.occluders_work.push(rect);
         }
-
-        self.tracked_windows.retain(|_, record| record.updated_this_tick);
     }
 }

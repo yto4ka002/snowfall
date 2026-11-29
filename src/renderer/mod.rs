@@ -6,7 +6,7 @@ pub mod resources;
 use crate::accumulation::AccumulationSystem;
 use crate::particle::ParticleSystem;
 use context::RenderContext;
-use draw::DrawEngine;
+use draw::{DrawEngine, ShelfGeometryCache, SpriteBatchCache};
 use overlay_window::OverlayWindow;
 use resources::RenderResources;
 use windows::core::Result;
@@ -16,6 +16,8 @@ pub struct Renderer {
     pub context: RenderContext,
     pub resources: RenderResources,
     occluders_buf: Vec<(f32, f32, f32, f32)>,
+    shelf_cache: ShelfGeometryCache,
+    sprite_cache: SpriteBatchCache,
 }
 
 impl Renderer {
@@ -33,6 +35,8 @@ impl Renderer {
             context,
             resources,
             occluders_buf: Vec::with_capacity(32),
+            shelf_cache: ShelfGeometryCache::new(),
+            sprite_cache: SpriteBatchCache::new(),
         })
     }
 
@@ -75,10 +79,14 @@ impl Renderer {
             particles,
             accumulation,
             tractor,
+            &mut self.shelf_cache,
+            &mut self.sprite_cache,
             settings.accumulation_opacity,
             occluders,
             self.overlay.x as f32,
             self.overlay.y as f32,
+            self.overlay.width as f32,
+            self.overlay.height as f32,
         )?;
 
         let sync_interval = if settings.target_fps <= 30 { 2 } else { 1 };

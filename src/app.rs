@@ -189,15 +189,17 @@ impl App {
             self.weather.update(dt, current_settings.wind_intensity);
             self.cursor.update(dt);
 
-            // Track window positions and bounds every frame for zero-lag motion
+            // Track window positions and bounds (4Hz full enum + 60Hz fast tracked-window bounds)
             self.window_tracker
                 .update(current_settings.shake_sensitivity);
 
-            self.segments_buf.clear();
-            for s in &self.window_tracker.all_visible_surfaces {
-                self.segments_buf.push((s.hwnd, s.x1, s.x2, s.y));
+            if self.window_tracker.surfaces_dirty {
+                self.segments_buf.clear();
+                for s in &self.window_tracker.all_visible_surfaces {
+                    self.segments_buf.push((s.hwnd, s.x1, s.x2, s.y));
+                }
+                self.accumulation.sync_with_windows(&self.segments_buf);
             }
-            self.accumulation.sync_with_windows(&self.segments_buf);
 
             PhysicsEngine::update(
                 &mut self.particles,

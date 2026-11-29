@@ -308,6 +308,10 @@ impl TractorSystem {
             }
         }
 
+        if cleared_sum > 0.05 {
+            shelf.mark_modified();
+        }
+
         if cleared_sum > 0.35 {
             self.snow_wave = (self.snow_wave + cleared_sum * 0.38).min(12.0);
 
@@ -371,6 +375,7 @@ impl TractorSystem {
             for h in shelf.heights.iter_mut() {
                 *h = 0.0;
             }
+            shelf.mark_modified();
 
             self.pop_next_job(accumulation);
         }

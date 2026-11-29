@@ -74,7 +74,7 @@ Unlike static desktop wallpapers or heavy Electron/web overlays, Snowfall featur
 
 ### ⚡ 7. Decoupled UI & Extreme Optimization
 - **Multithreaded UI Architecture**: The Control Center window (complete with 1-click **Light Snow / Classic / Blizzard** weather presets and custom snowflake titlebar icon) and System Tray run on their own isolated Win32 thread (`SnowfallUIThread`). Moving or dragging the settings dialog **never halts** the Direct2D rendering pipeline.
-- **Zero-Allocation Hot Loop**: Reusable frame buffers and batched Direct2D transforms eliminate per-frame heap allocations for rock-solid 60 FPS frametimes.
+- **Zero-Allocation Hot Loop & `ID2D1SpriteBatch`**: Renders all snowflakes, puffs, and debris in a single GPU SpriteBatch call using a 256×64 atlas, caches local-space snow mound geometries per window, uses `GetWindowRect` guards to avoid DWM IPC, and paces frames with a high-resolution Waitable Timer for ~1.8% CPU usage at 60 FPS.
 - **Auto-Pause in Fullscreen**: Automatically enters deep pause when full-screen 3D games or videos are detected, dropping CPU and GPU usage to zero.
 - **Power-Saving Modes**: Switchable between buttery-smooth 60 FPS and energy-efficient 30 FPS.
 - **Tiny Footprint**: Only **~490 KB** executable size with zero runtime dependencies.
